@@ -112,6 +112,14 @@ npm run deploy
 
 ### 変更ごとの注意
 
+**連携の送信先のポート（コードの変更、データベースの変更なし）**: 外部プラグインの送信先（hooks の配信・テスト送信・マニフェストの取得・行動の中継）のポートを、指定なし・80・443・8080・8443 に限りました（画像の取り込みと同じ）。**ほかのポート（例: `https://plugin.example:9000/`）で登録してある連携は、取り込んだ時点から送られなくなります**（配信は失敗として履歴に残り、連携の一覧に「この URL には送れません」と出ます）。外部プラグインを 443 などで受けるようにして、連携の URL を直してください。「つないだ」連携（プラグインの画面から「つなぐ」で作ったもの）は URL を変えられないので、プラグインを 443 などで受けるようにしてから、外して新しくつなぎ直してください（外すとその連携のトークン・プラグインのデータ（レビューなど）・ダイアログ・お知らせも消えるので、プラグインに送り直してもらいます）。バックアップの復元では、ほかのポートの送信先も残ります（同じく送られず、一覧に知らせが出ます）。
+
+**決済と管理画面のセッションの堅さ（コードの変更、データベースの変更なし）**:
+- Stripe Connect で、ショップの接続先を別のアカウントに変えた後に、前のアカウント（まだこのプラットフォームに接続しているもの）で、このショップの予約に支払われた通知が届いたときは、注文にはせず（今までどおり）、**その支払いを支払われたアカウントで返金する**ようになりました（今までは注文も返金も無く、ログに残るだけでした）。返金できなければ 500 を返して Stripe に再送させます。その支払いで先に注文が確定していた（記録の前に落ちた再送）ときと、Banto の予約ではない支払い（同じアカウントでほかの仕組みが作った Checkout など）は返金しません。予約の状態は変えません（返金すると決めてある予約は、同じ通知の再送のときだけ返金をやり直します）。接続を **外した** 後は Banto から前のアカウントを操作できないので、そのあいだに払われた支払いは Stripe の画面で返金してください（Worker のログに `event from account … is connected to …` と出ます）。
+- 管理画面のセッションの更新（refresh）が Supabase Auth の一時的な失敗（届かない・5xx・429）で失敗しても、ログアウトさせません。まだ使えるあいだは今のセッションのまま、切れていればエラーの画面を出し、開き直せば続けられます。refresh token そのものが断られた（失効・取り消し）ときは今までどおりログインへ戻ります。
+- 「プラグイン」の画面の Amazon Pay に、IPN のトピックの許可（`AMAZON_PAY_IPN_TOPIC_ARNS` / `AMAZON_PAY_IPN_TOPIC_ACCOUNTS`）が無いと知らせを出します（有効にしているショップでは赤）。
+- URL からの画像の取り込みに、全体の締め切り（30 秒、縮小のための元の画像は 60 秒）を付けました。
+
 **接続文字列でマイグレーションを当てるときの証明書（コードの変更、データベースの変更なし）**: 接続文字列の道（「別の方法: 接続文字列で適用する」とコマンドの `migrate`）でも、TLS の証明書を確かめます。既定の道（Supabase のアクセストークン）は変わりません。
 - Supabase のホストは、同梱の Supabase のルート証明書と公の発行元でいつも確かめます（ホスト名も）。`sslmode=disable` は断ります（`sslmode=require` を書いていても確かめます）。
 - `DB_MIGRATION_HOSTS` で許した自前の PostgreSQL は、`sslmode` を書かなければ証明書を確かめるようになりました（今までは確かめずに暗号化だけ）。自己署名などの証明書の DB は、接続文字列に `sslmode=require` を足すと今までと同じく暗号化だけで接続します（docs/self-hosted-db.md）。`sslmode=disable` はそのまま使えます。
@@ -197,6 +205,8 @@ npm run deploy
 - **0176_notice_channel（お知らせを LINE だけで受け取る）**: 会員の列 `customers.notice_channel` と、hooks の配信の索引 `hook_deliveries_fallback_of`・トリガー（積むときに `notice_line_only` を付ける・LINE の配信が失敗したとき / LINE のプラグインを止めた・外したときにメールへ配り直す）を足し、関数 `banto_notice_line_ready`・`banto_notice_line_only`・`banto_notice_line_fallback`・`notice_line_fallback`・`member_set_notice_channel` を足して、`member_get`・`api_customer_json` を定義し直します（docs/line.md §2）。当てるまでは会員ページに欄が出ず、今までどおりメールと LINE の両方を送ります。
 - **0177_line_test_member（LINE のテスト送信の宛先を会員のメールアドレスで）**: 関数 `line_test_recipient`（service_role だけ）を足します（docs/line.md §2「テスト送信と最近の送信」）。表・列は増えません。当てる前は、テスト送信の画面に会員のメールアドレスの欄が出ません。
 - **0178_line_test_member_id（LINE のテスト送信の宛先を会員の詳細から）**: 関数 `line_test_recipient_member`（service_role だけ）を足します（docs/line.md §2）。表・列は増えません。当てる前は、会員の詳細に「この会員に LINE のテスト送信」が出ません。
+- **0188_member_price_exclude_sale（会員価格をセール品に使わない）**: 会員価格の決まりに列 `price_rules.exclude_sale`（既定 false）を足し、単価を決める関数 `banto_sku_member_price` と、ログインしていない人に見せる会員価格の `banto_sku_member_price_floor` を定義し直します（docs/audiences.md「会員価格」）。当てるまでは会員価格の画面に「セール品には使わない」の欄が出ず、今までどおりセール品にも効きます。当てても今ある決まりの効き方は変わりません（印を付けた決まりだけがセール品に効かなくなります）。
+- **0186_hook_delivery_retry（失敗した配信を送り直す）**: 関数 `hook_deliveries_retry`（連携の項目の人だけ）を足します。表・列は増えません。当てると、連携の画面で失敗した配信を選んで送り直せるようになります（docs/hooks.md §5）。当てる前はボタンが出ません。
 - **0185_member_cart_images（会員のカートの画像）**: 関数 `product_member_images`（service_role だけ）を足します。表・列は増えません。ログイン中の会員のカートの画像を会員の読み取りの経路で読み、見せる相手を絞った商品（0098 の hide）の画像も、条件に合う会員のカートに出します（docs/audiences.md）。当てる前は、その画像はカートに出ません。
 - **0184_product_sale_filter（セール中の絞り込み）**: 商品に「セール中の SKU がある」の印（`products.has_sale`）を足し、SKU の価格・通常価格が変わったときにトリガーが書き直します（当てるときに今の商品を数える）。一覧の関数（`banto_product_list`・`product_public_list`・`product_member_list`）に引数 `p_sale` を足して定義し直し、`product_public_facets` が `sale`（セール中の商品の数）を返します。当てる前は `?filter.v.sale=1` を付けても絞らず、札・`::: products sale=1` は出しません（公開 API は 409）。
 - **0183_free_shipping_exclude_sale（送料無料の金額にセール商品を含まない）**: 関数 `member_free_shipping`（service_role だけ）を足し、`banto_audience_free_rules`・`banto_public_shipping`・`shop_audiences_render` を定義し直します（docs/audiences.md「送料無料とセール商品」）。表・列は増えません。当てる前は「配送と税」に印の欄が出ず、今までどおり商品の合計で比べます。
