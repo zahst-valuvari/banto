@@ -781,7 +781,9 @@ export class FakeSupabase {
       if (Array.isArray(c["brand"])) return (c["brand"] as string[]).some((x) => String(p["brand"] ?? "").toLowerCase() === x.toLowerCase());
       return false;
     };
-    const rules = this.tables.price_rules.filter((r) => r["shop_id"] === k["shop_id"] && r["enabled"] !== false
+    // 0188: セール品（通常価格のある SKU）には exclude_sale の決まりを使わない
+    const sale = k["compare_at_price_jpy"] !== null && k["compare_at_price_jpy"] !== undefined;
+    const rules = this.tables.price_rules.filter((r) => r["shop_id"] === k["shop_id"] && r["enabled"] !== false && !(r["exclude_sale"] === true && sale)
       && (!r["starts_at"] || Date.parse(String(r["starts_at"])) <= now) && (!r["ends_at"] || Date.parse(String(r["ends_at"])) > now)
       && (((r["sku_ids"] ?? []) as string[]).includes(String(k["id"])) || ((r["product_ids"] ?? []) as string[]).includes(String(p["id"])) || (r["product_condition"] ? leafOk(r["product_condition"] as Row) : false)));
     const cand = (r: Row) => (r["price_jpy"] !== null && r["price_jpy"] !== undefined ? Number(r["price_jpy"]) : Math.floor((base * (100 - Number(r["percent_off"]))) / 100));
@@ -1923,6 +1925,29 @@ export class FakeSupabase {
       if (args["p_grant"] && !requested) return json({ code: "P0001", message: "not_requested" }, 400);
       e["storefront_events"] = args["p_grant"] ? FakeSupabase.relayEffective(requested, args["p_grant"] as Row) : null;
       return json(e["storefront_events"]);
+    }
+    if (fn === "hook_deliveries_retry") {
+      // 0186: 本物は test/db/hook-retry.test.ts
+      if (!this.appliedMigrations.includes("0186_hook_delivery_retry")) return json({ code: "PGRST202", message: "Could not find the function public.hook_deliveries_retry" }, 404);
+      const shopId = String(args["p_shop_id"]);
+      if (!uid || !(this.ownedShopIds(uid).has(shopId) || this.memberPerms(uid, shopId).includes("integrations"))) return json({ code: "42501", message: "not_permitted" }, 403);
+      const ep = this.tables.hook_endpoints.find((e) => e["id"] === args["p_endpoint_id"] && e["shop_id"] === shopId);
+      if (!ep) return json({ code: "P0002", message: "not_found" }, 400);
+      if (ep["enabled"] !== true) return json({ code: "22023", message: "endpoint_disabled" }, 400);
+      const ids = args["p_ids"] as string[] | null;
+      if (ids && ids.length > 100) return json({ code: "22023", message: "too_many_deliveries" }, 400);
+      // 本物と同じ: 新しいものから 100 件を候補に、メールへ配り直し済み・LINE を止めたときの失敗・受け取らない出来事は送り直さない
+      const cand = this.tables.hook_deliveries
+        .filter((d) => d["shop_id"] === shopId && d["endpoint_id"] === ep["id"] && d["status"] === "failed" && (!ids || ids.includes(String(d["id"]))))
+        .sort((a, b) => String(b["created_at"]).localeCompare(String(a["created_at"])))
+        .slice(0, 100);
+      const excluded = (d: Row) =>
+        this.tables.hook_deliveries.some((f) => (f["payload"] as Row | undefined)?.["fallback_of"] === String(d["id"])) ||
+        String(d["last_error"] ?? "").startsWith("line_disabled:") ||
+        !((ep["events"] ?? []) as string[]).includes(String(d["event"]));
+      const target = cand.filter((d) => !excluded(d));
+      for (const d of target) Object.assign(d, { status: "pending", attempts: 0, next_attempt_at: this.now(), last_status: null, last_error: null });
+      return json({ retried: target.length, skipped: cand.length - target.length });
     }
     if (fn === "order_annotate") {
       // 0106: 本物は test/db/order-tags.test.ts
