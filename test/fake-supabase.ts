@@ -734,6 +734,32 @@ export class FakeSupabase {
     return this.orgMemberShops.some((m) => m.org_id === st["org_id"] && m.user_id === uid && m.perms.includes("stores"));
   }
 
+  /** 0191: 会員ごとの発行済みのクーポン（本物は banto_customer_coupon_grants、test/db/customer-coupon-grants.test.ts） */
+  customerCouponGrants(shopId: string, customerId: string, limit: number, before: Row | null, orders: boolean): { items: Row[]; next: Row | null } {
+    const n = Math.max(1, Math.min(Number(limit) || 50, 100));
+    const key = (g: Row) => `${String(g["created_at"] ?? "")}|${String(g["id"])}`;
+    const rows = this.tables.coupon_grants
+      .filter((g) => g["shop_id"] === shopId && g["customer_id"] === customerId)
+      .filter((g) => !before || key(g) < `${String(before["created_at"])}|${String(before["id"])}`)
+      .sort((x, y) => (key(x) < key(y) ? 1 : -1));
+    const now = new Date().toISOString();
+    const items = rows.slice(0, n).map((g) => {
+      const c = this.tables.coupon_campaigns.find((x) => x["id"] === g["campaign_id"]) ?? {};
+      const ends = (c["ends_at"] as string | null | undefined) ?? null;
+      const exp = (g["expires_at"] as string | null | undefined) ?? null;
+      const state = g["status"] !== "available" ? g["status"] : c["active"] === false ? "inactive" : (exp && exp <= now) || (ends && ends <= now) ? "expired" : "available";
+      const o = orders && (g["status"] === "used" || g["status"] === "held") && g["reservation_id"] ? this.tables.orders.find((x) => x["shop_id"] === shopId && x["reservation_id"] === g["reservation_id"]) : undefined;
+      return {
+        id: g["id"], code: g["code"], status: g["status"], state,
+        campaign: { id: c["id"], name: c["name"], kind: c["kind"], value: c["value"], active: c["active"] !== false },
+        expires_at: exp ?? ends, created_at: g["created_at"] ?? null, used_at: g["used_at"] ?? null,
+        order: o ? { id: o["id"], number: o["number"] } : null,
+      };
+    });
+    const last = rows.length > n ? items[n - 1]! : null;
+    return { items, next: last ? { created_at: last["created_at"], id: last["id"] } : null };
+  }
+
   private hasPerm(table: TableName, row: Row, uid: string | null): boolean {
     const perm = TABLE_PERM[table];
     const shopId = table === "shops" ? row["id"] : row["shop_id"];
@@ -1346,7 +1372,7 @@ export class FakeSupabase {
     return k ? { price: Number(k["price_jpy"]), compareAt: (k["compare_at_price_jpy"] as number | null) ?? null } : { price: null, compareAt: null };
   }
 
-  private productPublicList(args: Record<string, unknown>, aud: readonly string[] = []): Response {
+  private productPublicList(args: Record<string, unknown>, aud: readonly string[] = [], audienceOnly = false): Response {
     const shopId = args["p_shop_id"];
     if (!this.shopPublished(shopId)) return json({ items: [], next: null });
     const limit = Math.min(Math.max(Number(args["p_limit"] ?? 24) || 24, 1), 100);
@@ -1360,6 +1386,10 @@ export class FakeSupabase {
     // 0184: セール中（通常価格のある SKU を 1 つでも持つ）
     if ("p_sale" in args && !this.appliedMigrations.includes("0184_product_sale_filter")) return json({ code: "PGRST202", message: "Could not find the function public.product_public_list" }, 404);
     const wantSale = args["p_sale"] === true;
+    // 0187: 独自項目（同じ鍵はどれか、鍵どうしはすべて。絞り込みに使う公開の選択肢の項目だけ）
+    if ("p_attrs" in args && !this.appliedMigrations.includes("0187_product_attr_filter")) return json({ code: "PGRST202", message: "Could not find the function public.product_public_list" }, 404);
+    const wantAttrs = (args["p_attrs"] ?? null) as Record<string, string[]> | null;
+    if (wantAttrs && Object.keys(wantAttrs).some((k) => !this.attrFilterKeys(shopId).includes(k))) return json({ code: "22023", message: "invalid_attr_filter" }, 400);
     const wantOptions = (args["p_options"] ?? null) as Record<string, string[]> | null;
     const wantTags = [...new Set([...((args["p_tags"] as string[] | null) ?? []), ...(typeof args["p_tag"] === "string" ? [args["p_tag"]] : [])].map((t) => [...t.trim()].slice(0, 50).join("")).filter(Boolean))];
     if (wantTags.length > 5) return json({ code: "22023", message: "too_many_tags" }, 400);
@@ -1367,7 +1397,7 @@ export class FakeSupabase {
     const priceMax = args["p_price_max"] == null ? null : Number(args["p_price_max"]);
     if ((priceMin !== null && priceMin < 0) || (priceMax !== null && priceMax < 0)) return json({ code: "22023", message: "invalid_price_filter" }, 400);
     const rawQ = typeof args["p_q"] === "string" ? args["p_q"].trim() : "";
-    if (searchTooShort(rawQ) && wantTags.length === 0 && !args["p_category_ids"] && !args["p_brand"] && !wantSale) return json({ code: "22023", message: "q_too_short" }, 400);
+    if (searchTooShort(rawQ) && wantTags.length === 0 && !args["p_category_ids"] && !args["p_brand"] && !wantSale && !wantAttrs) return json({ code: "22023", message: "q_too_short" }, 400);
     const sort = String(args["p_sort"] ?? "new");
     const cats = args["p_category_ids"] as string[] | null;
     const brand = args["p_brand"] as string | null;
@@ -1391,12 +1421,13 @@ export class FakeSupabase {
     const withKeywords = this.appliedMigrations.includes("0163_product_search_keywords");
     const text = (p: Row) => [p["name"], p["brand"] ?? "", tagsOf(p).join(" "), String(p["description"] ?? "").slice(0, 300), withKeywords ? String(p["search_keywords"] ?? "") : ""].join(" ").toLowerCase();
     let rows: Entry[] = this.tables.products
-      .filter((p) => p["shop_id"] === shopId && p["published"] === true && this.productOpen(p, aud))
+      .filter((p) => p["shop_id"] === shopId && p["published"] === true && this.productOpen(p, aud) && (!audienceOnly || aud.includes(String(p["audience_id"]))))
       .filter((p) => wantTags.every((t) => tagsOf(p).includes(t)))
       .filter((p) => !wantOptions || Object.entries(wantOptions).every(([k, vals]) => vals.length === 0 || this.optionStock(p["id"]).some((o) => o.key === k && vals.includes(o.value))))
       .filter((p) => !cats || cats.includes(String(p["category_id"])) || ((p["extra_category_ids"] ?? []) as string[]).some((c) => cats.includes(c)))
       .filter((p) => !brand || p["brand"] === brand)
       .filter((p) => !wantSale || this.hasSale(p["id"]))
+      .filter((p) => !wantAttrs || Object.entries(wantAttrs).every(([k, vals]) => vals.includes(String(((p["attributes"] ?? {}) as Row)[k] ?? ""))))
       .filter((p) => qWords.every((w) => text(p).includes(w)))
       .filter((p) => since === null || Date.parse(String(p["updated_at"])) > since)
       .map((p) => {
@@ -1484,7 +1515,7 @@ export class FakeSupabase {
     return [...m.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : b.count - a.count));
   }
 
-  private productPublicFacets(shopId: string, tagLimit: number): { tags: { tag: string; count: number }[]; categories: Record<string, number>; price_max?: number | null; brands?: { brand: string; count: number }[]; sale?: number } {
+  private productPublicFacets(shopId: string, tagLimit: number): { tags: { tag: string; count: number }[]; categories: Record<string, number>; price_max?: number | null; brands?: { brand: string; count: number }[]; sale?: number; attrs?: { key: string; value: string; count: number }[] } {
     // 0150 から price_max（公開の一覧に出る商品のいちばん高い一覧の価格）
     const withMax = this.appliedMigrations.includes("0150_product_list_filters");
     if (!this.shopPublished(shopId)) return { tags: [], categories: {}, ...(withMax ? { price_max: null } : {}) };
@@ -1510,7 +1541,22 @@ export class FakeSupabase {
       ...(this.appliedMigrations.includes("0162_vendor_facets") ? { brands: this.brandFacets(products.filter((p) => this.productOpen(p, []))) } : {}),
       // 0184 から sale（セール中の公開の商品の数）
       ...(this.appliedMigrations.includes("0184_product_sale_filter") ? { sale: products.filter((p) => this.productOpen(p, []) && this.hasSale(p["id"])).length } : {}),
+      // 0187 から attrs（絞り込みに使う独自項目の鍵 × 値ごとの公開の商品の数）
+      ...(this.appliedMigrations.includes("0187_product_attr_filter") ? { attrs: this.attrFacets(String(shopId), products.filter((p) => this.productOpen(p, []))) } : {}),
     };
+  }
+
+  /** 絞り込みに使う独自項目の鍵（0187 の banto_attr_filter_keys） */
+  private attrFilterKeys(shopId: unknown): string[] {
+    const shop = this.tables.shops.find((x) => x["id"] === shopId);
+    const defs = ((shop?.["settings"] ?? {}) as Row)["product_fields"];
+    return Array.isArray(defs) ? (defs as Row[]).filter((f) => f["type"] === "select" && f["filter"] === true && f["public"] !== false).map((f) => String(f["key"])) : [];
+  }
+  private attrFacets(shopId: string, products: Row[]): { key: string; value: string; count: number }[] {
+    const keys = this.attrFilterKeys(shopId);
+    const counts = new Map<string, number>();
+    for (const p of products) for (const [k, v] of Object.entries((p["attributes"] ?? {}) as Row)) if (keys.includes(k) && typeof v === "string" && v) counts.set(`${k}\u0000${v}`, (counts.get(`${k}\u0000${v}`) ?? 0) + 1);
+    return [...counts].map(([kv, count]) => ({ key: kv.split("\u0000")[0]!, value: kv.split("\u0000")[1]!, count })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : b.count - a.count || (a.value < b.value ? -1 : 1)));
   }
 
   /** セール中（通常価格のある SKU を 1 つでも持つ。0184 の products.has_sale） */
@@ -1703,7 +1749,18 @@ export class FakeSupabase {
       const p = this.tables.products.find((x) => x["shop_id"] === args["p_shop_id"] && x["slug"] === args["p_slug"] && x["published"] === true);
       return json(p && this.shopPublished(args["p_shop_id"]) && p["audience_id"] && p["audience_mode"] !== "buy" && !p["audience_hide"] ? "members" : null);
     }
-    if (fn === "product_member_list") return this.productPublicList(args, this.memberAudienceIds(args));
+    if (fn === "product_member_list") {
+      // 0190: その条件の商品だけ（会員がその条件に合うときだけ）/ ふつうの一覧はショップが混ぜないと決めた条件を足さない
+      if (("p_list" in args || "p_audience" in args) && !this.appliedMigrations.includes("0190_list_exclude_audiences")) return json({ code: "PGRST202", message: "Could not find the function public.product_member_list" }, 404);
+      const aud = this.memberAudienceIds(args);
+      if (typeof args["p_audience"] === "string") return this.productPublicList(args, aud.includes(args["p_audience"]) ? [args["p_audience"]] : [], true);
+      if (args["p_list"] === true) {
+        const shop = this.tables.shops.find((x) => x["id"] === args["p_shop_id"]);
+        const ex = ((shop?.["settings"] as Row | undefined)?.["audiences_list_exclude"] ?? []) as string[];
+        return this.productPublicList(args, aud.filter((a) => !ex.includes(a)));
+      }
+      return this.productPublicList(args, aud);
+    }
     // 0123: 商品ごとのお気に入りの人数（本物は catalog か customers の項目を確かめる。test/db/favorites.test.ts）
     if (fn === "product_favorite_counts") {
       const out: Record<string, number> = {};
@@ -2381,7 +2438,8 @@ export class FakeSupabase {
       return json({ issued: n });
     }
     if (fn === "coupon_grant_revoke") {
-      if (!uid || !this.ownedShopIds(uid).has(args["p_shop_id"] as string)) return json({ code: "42501", message: "shop_not_found" }, 403);
+      // 0024 から項目 marketing
+      if (!uid || !(this.ownedShopIds(uid).has(args["p_shop_id"] as string) || this.memberPerms(uid, args["p_shop_id"]).includes("marketing"))) return json({ code: "42501", message: "shop_not_found" }, 403);
       const g = this.tables.coupon_grants.find((x) => x["id"] === args["p_grant_id"] && x["shop_id"] === args["p_shop_id"] && x["status"] === "available");
       if (g) g["status"] = "revoked";
       return json(Boolean(g));
@@ -2682,6 +2740,13 @@ export class FakeSupabase {
       cur["attributes"] = next;
       cur["updated_at"] = this.now();
       return json(next);
+    }
+    if (fn === "customer_coupon_grants") {
+      // 0191。会員の詳細の「クーポン」。項目 customers、注文の番号は項目 orders もある人だけ
+      const shopId = String(args["p_shop_id"]);
+      const can = (p: string) => this.ownedShopIds(uid).has(shopId) || this.memberPerms(uid, shopId).includes(p);
+      if (!can("customers")) return json({ code: "42501", message: "shop_not_found" }, 403);
+      return json(this.customerCouponGrants(shopId, String(args["p_customer_id"]), Number(args["p_limit"] ?? 50), (args["p_before"] as Row | null) ?? null, can("orders")));
     }
     if (fn === "customer_login_providers") {
       // 0168。会員の詳細の「LINE・Google の連携」（ID は返さない）。項目 customers
@@ -3231,6 +3296,14 @@ export class FakeSupabase {
         case "api_article_save": return save("articles", { shop_id: shopId, blog_id: blog!["id"] }, args["p_article"] as Row);
         case "api_article_trash": return trash(arts.find((r) => r["id"] === args["p_article_id"]));
       }
+    }
+    if (fn === "api_customer_coupons") {
+      // 0191。coupons:read、注文は orders:read もあるときだけ
+      if (!need("coupons:read")) return unauthorized();
+      const shop = this.tables.shops.find((x) => x["id"] === shopId);
+      if (((shop?.["settings"] as Row | undefined)?.["modules"] as Row | undefined)?.["coupons"] !== true) return json({ code: "P0001", message: "module_disabled" }, 400);
+      if (!this.tables.customers.some((x) => x["shop_id"] === shopId && x["id"] === args["p_customer_id"])) return json({ code: "P0001", message: "not_found" }, 400);
+      return json(this.customerCouponGrants(shopId, String(args["p_customer_id"]), Number(args["p_limit"] ?? 50), (args["p_before"] as Row | null) ?? null, need("orders:read")));
     }
     if (fn.startsWith("api_coupon")) {
       if (!need(/create|update|delete|issue|revoke/.test(fn) ? "coupons:write" : "coupons:read")) return unauthorized();
@@ -4961,6 +5034,18 @@ export class FakeSupabase {
       });
     }
     // 0180: お支払いに戻る（本物は test/db/payment-resume.test.ts）
+    // 0189: Stripe Connect の決済ページとそれを作ったアカウント
+    if (fn === "reservation_set_stripe_session") {
+      const r = this.tables.reservations.find((x) => x["id"] === args["p_reservation_id"] && x["shop_id"] === args["p_shop_id"] && x["status"] === "pending");
+      if (!r || r["stripe_account"] || r["stripe_session"]) return json(false);
+      r["stripe_account"] = args["p_account"];
+      r["stripe_session"] = args["p_session"];
+      return json(true);
+    }
+    if (fn === "reservation_stripe_session") {
+      const r = this.tables.reservations.find((x) => x["id"] === args["p_reservation_id"] && x["shop_id"] === args["p_shop_id"]);
+      return json(r?.["stripe_account"] && r?.["stripe_session"] ? { account: r["stripe_account"], session: r["stripe_session"] } : null);
+    }
     if (fn === "reservation_set_payment_session") {
       const r = this.tables.reservations.find((x) => x["id"] === args["p_reservation_id"] && x["shop_id"] === args["p_shop_id"] && x["status"] === "pending");
       const cur = (r?.["payment_session"] as { id?: string } | undefined)?.id ?? null;
