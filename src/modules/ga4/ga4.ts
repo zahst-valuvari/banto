@@ -18,35 +18,75 @@ export function ga4Id(settings: Record<string, unknown> | null | undefined): str
   return typeof id === "string" && GA4_ID_RE.test(id) ? id : null;
 }
 
+/** サーバーから購入を送る設定が効いているか（モジュールが ON・測定 ID がある・settings.analytics.mp。0193、src/modules/ga4/mp.ts）。このときブラウザは purchase を送らない */
+export function ga4MpOn(settings: Record<string, unknown> | null | undefined): boolean {
+  if (!moduleEnabled(settings, GA4_MODULE) || !ga4Id(settings)) return false;
+  const a = settings?.["analytics"];
+  return Boolean(a && typeof a === "object" && !Array.isArray(a) && (a as Record<string, unknown>)["mp"] === true);
+}
+
 // page_view は GA4 の config が自分で送るので重ねない。記事は GA4 の決まったイベントが無いので view_article（独自のイベント）
 const GA4_EVENT: Record<ShopEvent["type"], string | null> = {
   product_view: "view_item",
+  list_view: "view_item_list",
   cart_add: "add_to_cart",
+  cart_remove: "remove_from_cart",
   cart_view: "view_cart",
   checkout_start: "begin_checkout",
+  shipping_info: "add_shipping_info",
+  payment_info: "add_payment_info",
   purchase: "purchase",
   article_view: "view_article",
   page_view: null,
 };
 
-/** 出来事 → GA4 の EC のイベントの引数（https://developers.google.com/analytics/devguides/collection/ga4/ecommerce） */
+/** GA4 の items の 1 行。price は値引きの後の単価、discount は 1 個あたりの値引き（GA4 の決まり） */
+function ga4Item(i: ShopEvent["items"][number], index?: number): Record<string, unknown> {
+  const discount = i.discount && i.discount > 0 ? i.discount : 0;
+  return {
+    ...(i.sku ? { item_id: i.sku } : {}),
+    item_name: i.name,
+    ...(i.variant ? { item_variant: i.variant } : {}),
+    ...(i.brand ? { item_brand: i.brand } : {}),
+    ...(i.category ? { item_category: i.category } : {}),
+    price: i.price - discount,
+    ...(discount ? { discount } : {}),
+    ...(i.quantity ? { quantity: i.quantity } : {}),
+    ...(index !== undefined ? { index } : {}),
+  };
+}
+
+/**
+ * 出来事 → GA4 の EC のイベントの引数（https://developers.google.com/analytics/devguides/collection/ga4/ecommerce）。
+ * value は明細の合計（price × quantity。GA4 の決まりで送料・税を含めない）。数量の無い出来事（商品を見た・一覧）は出来事の金額。
+ * 送料・手数料は shipping、消費税は tax に分けて送る。
+ */
 export function ga4Params(e: ShopEvent): Record<string, unknown> {
   if (e.type === "article_view" && e.article) return { article_id: e.article.id, blog: e.article.blog, ...(e.article.author ? { author: e.article.author } : {}) };
+  const items = e.items.map((i, n) => ga4Item(i, e.type === "list_view" ? n : undefined));
+  const counted = e.items.length > 0 && e.items.every((i) => i.quantity);
+  const value = counted ? e.items.reduce((sum, i) => sum + (i.price - (i.discount && i.discount > 0 ? i.discount : 0)) * (i.quantity ?? 0), 0) : e.value_jpy;
+  if (e.type === "list_view") return { ...(e.list ? { item_list_id: e.list.id, item_list_name: e.list.name } : {}), items };
   return {
     currency: "JPY",
-    value: e.value_jpy,
-    items: e.items.map((i) => ({ item_id: i.sku, item_name: i.name, ...(i.variant ? { item_variant: i.variant } : {}), price: i.price, ...(i.quantity ? { quantity: i.quantity } : {}) })),
+    value,
+    items,
     // GA4 は同じ transaction_id の購入を重ねて数えない（完了画面を開き直しても 1 回）
     ...(e.order_number !== undefined ? { transaction_id: String(e.order_number) } : {}),
+    ...(e.shipping_jpy !== undefined || e.fee_jpy !== undefined ? { shipping: (e.shipping_jpy ?? 0) + (e.fee_jpy ?? 0) } : {}),
+    ...(e.tax_jpy !== undefined ? { tax: e.tax_jpy } : {}),
+    ...(e.coupon ? { coupon: e.coupon } : {}),
+    ...(e.payment_type ? { payment_type: e.payment_type } : {}),
   };
 }
 
 /** <script> の中に置く JSON（</script> や <!-- で抜けさせない） */
 const scriptJson = (v: unknown) => JSON.stringify(v).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
-export function ga4Tags(id: string, events: readonly ShopEvent[]): HeadTag[] {
+export function ga4Tags(id: string, events: readonly ShopEvent[], opts: { serverPurchase?: boolean } = {}): HeadTag[] {
   const calls = events
-    .filter((e) => GA4_EVENT[e.type])
+    // サーバーから送るショップ（0193）は、二重に数えないよう purchase をブラウザから送らない
+    .filter((e) => GA4_EVENT[e.type] && !(opts.serverPurchase && e.type === "purchase"))
     .map((e) => `gtag("event",${scriptJson(GA4_EVENT[e.type])},${scriptJson(ga4Params(e))});`)
     .join("");
   return [
@@ -59,6 +99,6 @@ export const ga4Head: StorefrontHeadContributor = {
   module: GA4_MODULE,
   tags(shop: PublicShop, events) {
     const id = moduleEnabled(shop.settings, GA4_MODULE) ? ga4Id(shop.settings) : null;
-    return id ? ga4Tags(id, events) : [];
+    return id ? ga4Tags(id, events, { serverPurchase: ga4MpOn(shop.settings) }) : [];
   },
 };
