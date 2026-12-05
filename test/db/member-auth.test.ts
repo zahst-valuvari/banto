@@ -22,7 +22,7 @@ describe.skipIf(!dbAvailable)("会員のログイン（0012_member_auth）", () 
   });
   afterAll(closePool);
 
-  type Start = { send: boolean; challenge_id: string; mail_from: string };
+  type Start = { send: boolean; challenge_id: string; mail_from: string; known?: boolean };
   type Verify = { ok: boolean; reason?: string; customer_id?: string; session_epoch?: number; created?: boolean; email?: string; return_to?: string | null };
   const start = (shopId: string, email: string, code: string, opts: { ip?: string; returnTo?: string } = {}) =>
     asService(async (c) => (await c.query<{ r: Start }>("select member_login_start($1, $2, $3, $4, $5, $6) as r", [shopId, email, h(`code:${code}`), h(`link:${code}`), opts.ip ? h(opts.ip) : null, opts.returnTo ?? null])).rows[0]!.r);
@@ -31,13 +31,17 @@ describe.skipIf(!dbAvailable)("会員のログイン（0012_member_auth）", () 
 
   it("コードで入ると会員になる（初回が会員登録）。2 回目は同じ会員。リンクのトークンでも入れる。使ったら終わり", async () => {
     const s1 = await start(a.shopId, " Hanako@Example.com ", "111111");
-    expect(s1).toMatchObject({ send: true, mail_from: "Shop <shop@example.com>" });
+    // 0195: まだ会員がいないので known は false（メールは「会員登録のコード」）
+    expect(s1).toMatchObject({ send: true, mail_from: "Shop <shop@example.com>", known: false });
     const v1 = await verify(a.shopId, s1.challenge_id, "111111");
     expect(v1).toMatchObject({ ok: true, created: true, email: "hanako@example.com", session_epoch: 0 });
     // 使用済み
     expect(await verify(a.shopId, s1.challenge_id, "111111")).toEqual({ ok: false, reason: "expired" });
 
     const s2 = await start(a.shopId, "hanako@example.com", "222222", { returnTo: "https://wp.example/login" });
+    // 0195: 会員になった後は known が true（メールは「ログインのコード」）。大文字・空白の違いも同じ会員
+    expect(s2.known).toBe(true);
+    expect((await start(b.shopId, "hanako@example.com", "333333")).known).toBe(false);
     const v2 = await verify(a.shopId, s2.challenge_id, null, "222222");
     expect(v2).toMatchObject({ ok: true, created: false, customer_id: v1.customer_id, return_to: "https://wp.example/login" });
     expect((await getPool().query("select count(*)::int as n, max(last_login_at) is not null as seen from customers where shop_id = $1", [a.shopId])).rows[0]).toEqual({ n: 1, seen: true });

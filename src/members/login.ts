@@ -47,17 +47,19 @@ export async function startLogin(
   }
   if (started.send) {
     const link = opts.link(started.challenge_id, token);
+    const isNew = started.known === false;
     try {
       await sendMail(deps.mailer, {
         from: started.mail_from,
         to: email,
-        subject: tf("member.mail_subject", { shop: shop.name, code }),
-        text: tf("member.mail_body", { shop: shop.name, code, link }),
+        // はじめての方（0195 の known が false）には「会員登録」の文、もういる方・当てる前の DB では「ログイン」の文
+        subject: tf(isNew ? "member.mail_subject_new" : "member.mail_subject", { shop: shop.name, code }),
+        text: tf(isNew ? "member.mail_body_new" : "member.mail_body", { shop: shop.name, code, link }),
         html: renderMailHtml(shop, {
-          heading: t("member.mail_heading"),
-          paragraphs: [tf("member.mail_intro", { shop: shop.name })],
+          heading: t(isNew ? "member.mail_heading_new" : "member.mail_heading"),
+          paragraphs: [tf(isNew ? "member.mail_intro_new" : "member.mail_intro", { shop: shop.name })],
           code,
-          button: { label: t("member.mail_button"), url: link },
+          button: { label: t(isNew ? "member.mail_button_new" : "member.mail_button"), url: link },
           note: t("member.mail_note"),
         }),
       });

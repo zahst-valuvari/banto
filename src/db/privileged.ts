@@ -146,6 +146,8 @@ export interface MemberLoginStart {
   send: boolean;
   challenge_id: string;
   mail_from: string;
+  /** このアドレスの会員がもういるか（0195。メールの文を分けるだけ。当てる前の DB では無い） */
+  known?: boolean;
 }
 export type MemberLoginVerify =
   | { ok: true; customer_id: string; session_epoch: number; email: string; created: boolean; return_to: string | null }
