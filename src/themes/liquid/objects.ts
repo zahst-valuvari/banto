@@ -420,6 +420,8 @@ export function cartObject(u: UrlBase, lines: CartLine[], discounts: CartDiscoun
     const opts = Object.entries(l.sku.options ?? {}).map(([key, value]) => ({ name: optionLabel(u.optionNames ?? {}, key), value: String(value) }));
     const variantTitle = l.sku.name || opts.map((o) => o.value).join(" / ") || null;
     const price = money(l.sku.price_jpy)!;
+    const regularPrice = money(l.sku.regular_price_jpy ?? l.sku.price_jpy)!;
+    const memberPrice = l.sku.regular_price_jpy !== undefined && l.sku.regular_price_jpy > l.sku.price_jpy ? price : null;
     const url = productUrl(u.shopPath, l.product.slug, { sku: l.sku.code });
     return {
       id: l.sku.id,
@@ -446,7 +448,10 @@ export function cartObject(u: UrlBase, lines: CartLine[], discounts: CartDiscoun
       image,
       featured_image: image,
       options_with_values: opts,
-      variant: { id: l.sku.id, title: variantTitle ?? l.sku.code, sku: l.sku.code, price, available: l.sku.available > 0, options: opts.map((o) => o.value) },
+      // 会員価格（0099）: 会員のカートは price がこの会員の単価。regular_price は通常の価格、member_price は通常より安いときだけ（商品の variant と同じ名前）
+      regular_price: regularPrice,
+      member_price: memberPrice,
+      variant: { id: l.sku.id, title: variantTitle ?? l.sku.code, sku: l.sku.code, price, regular_price: regularPrice, member_price: memberPrice, available: l.sku.available > 0, options: opts.map((o) => o.value) },
       product: { id: l.product.id, handle: l.product.slug, title: l.product.name, url: productUrl(u.shopPath, l.product.slug), vendor: l.product.brand ?? "", tags: l.product.tags ?? [] },
       requires_shipping: true,
       // 在庫が足りない行（Banto の判定。確認画面へは進めない）
