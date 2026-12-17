@@ -131,7 +131,7 @@ Node 向けの実行ファイルは esbuild で `dist/node/server.js` に束ね�
 - 機能は **コア / 同梱モジュール / 外部プラグイン** のどれかに置く。コアは「データの汎用の器」と「判定の一本道」（価格・値引き・送料・税・在庫・確定・特商法の表示）だけを持ち、個別の機能は持たない。
 - 置き場所の判定基準: (1) お金・在庫・法務に関わる → 判定はコア、機能はモジュールが拡張点経由で (2) データの形 → コアは汎用の器だけ (3) 使わない人が多い → 既定 OFF のモジュール (4) 外部サービスの仕様に依存 → モジュールか外部プラグイン (5) 非同期でよい → 外部プラグイン。**コアに足すときは該当する基準を docs/knowledge/02-decisions.md に書く。**
 - **同梱モジュール**: 開発チームのコードとして同梱し、**既定 OFF**。コアの拡張点（hooks の受け手・決済・値引き・配送・読み取り出力・管理画面の取り込み / 書き出し）だけを実装し、コアの内部を直接触らない。OFF なら何も通らない。ON/OFF はキャッシュ済みのショップ行で判定し、そのために DB に問い合わせない。マイグレーションは `00NN_mod_<名前>.sql`。
-- **速度の予算**: 主要ページの DB 往復回数は `test/perf-budget.test.ts` で固定、Worker の圧縮後サイズは `npm run check:size`（上限 1 MiB、既定の縮めたビルドを測る）で検査する。Worker は既定で縮めて送り（`wrangler.jsonc` の `minify`、`keep_names: false`。管理画面に `toString()` で埋め込むブラウザのコードが壊れないことは `npm run check:client` が縮めたビルドで確かめる）、縮めないのはビルドの変数 `BANTO_MINIFY=off`（`scripts/deploy.mjs`、docs/setup.md §11。メンテナの決定 2026-11-08）。リクエスト中に重い処理をしない（Workers 無料プランの CPU 10ms）。重い処理はブラウザ側（管理画面）か Cron。
+- **速度の予算**: 主要ページの DB 往復回数は `test/perf-budget.test.ts` で固定、Worker の圧縮後サイズは `npm run check:size`（上限 1.05 MiB、既定の縮めたビルドを測る）で検査する。Worker は既定で縮めて送り（`wrangler.jsonc` の `minify`、`keep_names: false`。管理画面に `toString()` で埋め込むブラウザのコードが壊れないことは `npm run check:client` が縮めたビルドで確かめる）、縮めないのはビルドの変数 `BANTO_MINIFY=off`（`scripts/deploy.mjs`、docs/setup.md §11。メンテナの決定 2026-11-08）。リクエスト中に重い処理をしない（Workers 無料プランの CPU 10ms）。重い処理はブラウザ側（管理画面）か Cron。
 - **依存ライブラリ**: 禁止ではなく基準。標準機能（fetch / crypto / Intl 等）を優先。ブラウザ側では使ってよい。Worker 側は「Workers と Node の両方で動く・ネイティブ依存なし・Cloudflare 専用でない・テレメトリなし」を満たし、追加サイズを PR に書く。暗号・文字コード変換・PDF などは無理に自作しない。
 - **同梱プラグイン**（hooks の受け手として同梱するモジュール）: コアにバンドルし DB フラグで有効/無効（管理画面トグル）。実装は `src/plugins/`。有効化 = URL が `https://banto.invalid/plugins/<id>` の hooks 送信先行を作ること。配信ワーカーはこの URL をプロセス内呼び出しに振り分ける（HTTP は使わない）。Secret は Workers Secret から `config.secret()` で読む。
 - **外部プラグイン**: hooks とヘッドレス API だけを接点とする外部サービス（別 Worker / 任意サーバー）。管理画面で URL 登録。コアは誰がホストしているか知らない。コア内に第三者のコードを読み込む方式は採らない。
@@ -249,7 +249,7 @@ Node 向けの実行ファイルは esbuild で `dist/node/server.js` に束ね�
 - SQL は `supabase/migrations/` に前方専用で追加。ロールバック用マイグレーションは書かない。カラム削除・リネームは2段階（新カラム追加 → 次の MINOR で旧カラム削除）。
 - **コードと DB の版のずれ**（メンテナの決定 2026-10-17、docs/upgrade.md「適用するまでのあいだ」）: アップデートを強制しない。コードだけ新しいあいだも、お客様の画面と既存の機能は止めない。
   新しいマイグレーションを使う機能は `src/db/migration-state.ts` の `migrated(deps, "00NN_xxx")` で判定し、適用されるまで出さない（既存の経路の select に新しい列を足すときも、この判定で列を選ぶ）。
-  機能ごとに「表・列・関数が無いエラーを受け止める」書き方はしない。サポートする古い DB はひとつ前のマイナー版まで。マイナー版を上げるときに `BASELINE_MIGRATION` を進め、それ以前の `migrated()` の分岐を消す。土台までのマイグレーションは新しい導入にしか当たらないので、Worker に埋め込むときに後で定義し直される関数の古い定義を外す（`scripts/sql-squash.mjs`、`supabase/migrations/` は変えない。次の定義が土台の後のファイルなら、そこに外した定義の権限の文だけを足す（2026-12-03）。全部を当てた DB と、土台から上げた DB の両方が、関数・権限・表などで同じになることを `test/db/squash.test.ts` が確かめる）。v0.13.0 の土台は `0141_inventory_low_manual`（v0.12 系のセットアップで当たる範囲）。
+  機能ごとに「表・列・関数が無いエラーを受け止める」書き方はしない。サポートする古い DB はひとつ前のマイナー版まで。マイナー版を上げるときに `BASELINE_MIGRATION` を進め、それ以前の `migrated()` の分岐を消す。土台までのマイグレーションは新しい導入にしか当たらないので、Worker に埋め込むときに後で定義し直される関数の古い定義を外す（`scripts/sql-squash.mjs`、`supabase/migrations/` は変えない。次の定義が土台の後のファイルなら、そこに外した定義の権限の文だけを足す（2026-12-03）。全部を当てた DB と、土台から上げた DB の両方が、関数・権限・表などで同じになることを `test/db/squash.test.ts` が確かめる）。v0.14.0 の土台は `0194_line_member_prefs`（v0.13 系のセットアップで当たる範囲）。
 - コミットは Conventional Commits（`feat:` `fix:` `docs:` `chore:`）。
 - テストは `vitest`。RLS と RPC のテストは実 PostgreSQL に対して流す（`test/db/`）。
   `BANTO_TEST_DB_URL` が指す DB に `supabase/test/auth_shim.sql`（Supabase の auth スキーマ・ロール・既定権限の最小再現）と

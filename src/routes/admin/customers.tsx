@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { csvCell } from "../../util/csv";
 import type { AppEnv } from "../../app";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../i18n/time";
@@ -10,11 +9,7 @@ import { requireOwner } from "./auth";
 /** CSV に入れる行の上限（一覧と同じ条件の新しい順）。それより多いときは条件で絞る。全件のバックアップは docs/backup.md */
 const CSV_MAX_ROWS = 5000;
 import { loadShop } from "./shops";
-import { migrated } from "../../db/migration-state";
-import { IDENTITY_IMPORT_MIGRATION } from "./customer-identities";
-import { LINE_MEMBER_PREFS_MIGRATION, NOTICE_CHANNEL_MIGRATION } from "../../members/notice-channel";
-import { LINE_TEST_MEMBER_ID_MIGRATION } from "./line-messaging";
-import { kindsFor, remindersReady } from "./notices";
+import { kindsFor } from "./notices";
 import { can } from "./access";
 import { DbError, type DbClient, type Filter } from "../../db/client";
 import { ADMIN_PAGE_SIZE, Pager, olderThan, readAfter, searchRows, splitPage, type PagePosition } from "./paging";
@@ -23,14 +18,14 @@ import { createMailer, sendMail } from "../../mail/send";
 import { moduleEnabled } from "../../modules/registry";
 import { PASSKEY_MODULE } from "../../modules/passkey";
 import { FAVORITES_MODULE } from "../../modules/favorites";
-import { CUSTOMER_COUPONS_MIGRATION, couponCursorOf, readCouponCursor, type CustomerCouponPage } from "../../coupons/customer-grants";
+import { couponCursorOf, readCouponCursor, type CustomerCouponPage } from "../../coupons/customer-grants";
 import { attributeRows, attributesFromForm, customerFields, externalRef, type CustomerField } from "../../customers/fields";
 import { SearchBar, readSort, searchChips, searchHref, type SearchParams } from "./search";
 import { UUID_RE } from "../../util/cursor";
 import { yen } from "../common";
 import type { MessageKey } from "../../i18n";
 import { ViewTabs, viewsOf } from "./views";
-import { CsvExportPanel, csvBody, csvHeaders, csvName, csvTruncatedLine, readCsvChoice, stripConditions, type CsvColumn, type CsvPreset } from "./csv-export";
+import { CsvExportPanel, csvBody, csvHeaders, csvName, csvNoColumns, readCsvChoice, stripConditions, type CsvColumn, type CsvPreset } from "./csv-export";
 
 /**
  * 会員一覧・削除（退会依頼への対応）・メールアドレスの変更（メールを失った会員の救済）。/admin/shops/:shopId/customers
@@ -176,11 +171,9 @@ customers.get("/:shopId/customers", requireOwner, async (c: AdminContext) => {
   if (!shop) return c.text(t("shop.not_found"), 404);
   const after = readAfter(c.req.query("after"));
   if (after === null) return c.text(t("error.generic"), 400);
-  const [list, identityImport] = await Promise.all([
-    listCustomers(c, shopId, shop.settings ?? {}, { limit: ADMIN_PAGE_SIZE + 1, ...(after ? { after } : {}) }),
-    // LINE・Google の ID の取り込み（0168）は組織の owner / admin だけ
-    can(c.get("shopAccess"), "admin") ? migrated({ db: owner(c).db, cache: c.get("adapters").cache }, IDENTITY_IMPORT_MIGRATION) : Promise.resolve(false),
-  ]);
+  const list = await listCustomers(c, shopId, shop.settings ?? {}, { limit: ADMIN_PAGE_SIZE + 1, ...(after ? { after } : {}) });
+  // LINE・Google の ID の取り込み（0168）は組織の owner / admin だけ
+  const identityImport = can(c.get("shopAccess"), "admin");
   const { fields, params, filtered } = list;
   const page = splitPage(list.rows, (r) => r.created_at);
   const rows = page.rows;
@@ -347,31 +340,20 @@ customers.get("/:shopId/customers/:customerId", requireOwner, async (c: AdminCon
     can(access, "orders") ? db.from<MemberOrderRow>("orders").select("id,number,status,total_jpy,created_at", { eq: { shop_id: shopId, customer_id: customerId }, order: "created_at.desc,id.desc", limit: 20 }) : Promise.resolve(null),
     inquiriesOn ? db.from<MemberInquiryRow>("inquiries").select("id,number,created_at", { eq: { shop_id: shopId, customer_id: customerId }, order: "created_at.desc", limit: 20 }) : Promise.resolve(null),
     // ログインの方法（LINE / Google の別だけ。取り込みで結んだかも分かるように、0168 から）
-    migrated({ db, cache: c.get("adapters").cache }, IDENTITY_IMPORT_MIGRATION).then((on) => (on ? db.rpc<string[] | null>("customer_login_providers", { p_shop_id: shopId, p_customer_id: customerId }) : null)),
-    // お知らせの受け取り方（0176、本人が選ぶ。ここでは見るだけ）
-    // 0194 から LINE の友だちの状態と LINE の案内の同意も（本人が選ぶ。運営者は同意を外せるだけ）
-    Promise.all([migrated({ db, cache: c.get("adapters").cache }, NOTICE_CHANNEL_MIGRATION), migrated({ db, cache: c.get("adapters").cache }, LINE_MEMBER_PREFS_MIGRATION)]).then(([on, prefs]) =>
-      on
-        ? db
-            .from<LinePrefsRow>("customers")
-            .selectOne(prefs ? "notice_channel,line_friend,line_marketing_consent" : "notice_channel", { eq: { shop_id: shopId, id: customerId } })
-            .then((x) => (x ? { channel: x.notice_channel ?? null, prefs, friend: x.line_friend ?? null, lineMarketing: x.line_marketing_consent ?? null } : null))
-        : null,
-    ),
-    moduleEnabled(shop.settings, "coupons")
-      ? migrated({ db, cache: c.get("adapters").cache }, CUSTOMER_COUPONS_MIGRATION).then((on) =>
-          on ? db.rpc<CustomerCouponPage>("customer_coupon_grants", { p_shop_id: shopId, p_customer_id: customerId, p_limit: 50, p_before: couponsAfter }) : null,
-        )
-      : Promise.resolve(null),
+    db.rpc<string[] | null>("customer_login_providers", { p_shop_id: shopId, p_customer_id: customerId }),
+    // お知らせの受け取り方（0176）と LINE の友だちの状態・LINE の案内の同意（0194）。本人が選ぶ。運営者は見るのと同意を外せるだけ
+    db
+      .from<LinePrefsRow>("customers")
+      .selectOne("notice_channel,line_friend,line_marketing_consent", { eq: { shop_id: shopId, id: customerId } })
+      .then((x) => (x ? { channel: x.notice_channel ?? null, friend: x.line_friend ?? null, lineMarketing: x.line_marketing_consent ?? null } : null)),
+    moduleEnabled(shop.settings, "coupons") ? db.rpc<CustomerCouponPage>("customer_coupon_grants", { p_shop_id: shopId, p_customer_id: customerId, p_limit: 50, p_before: couponsAfter }) : Promise.resolve(null),
   ]);
   // この会員に発行するキャンペーンの選択肢: クーポンの欄が出ていて、項目 marketing の人だけ（有効で終わっていないもの）
   const issueCampaigns = coupons && can(access, "marketing") ? await loadIssuableCampaigns(owner(c).db, shopId) : [];
   const fields = customerFields(shop.settings);
   const ref = externalRef(r.external_ref);
   // この会員に LINE のテスト送信（0178）: LINE と結びついた会員で、連携・ショップの設定・会員の項目を持つ人だけ
-  const lineTest =
-    (providers ?? []).includes("line") && can(access, "integrations") && can(access, "settings") && can(access, "customers") && (await migrated({ db, cache: c.get("adapters").cache }, LINE_TEST_MEMBER_ID_MIGRATION));
-  const reminders = lineTest && (await remindersReady(c));
+  const lineTest = (providers ?? []).includes("line") && can(access, "integrations") && can(access, "settings") && can(access, "customers");
   const code = c.req.query("flash") ?? c.req.query("error") ?? "";
   const msg = DETAIL_FLASH[code];
   const self = customerPath(shopId, customerId);
@@ -506,7 +488,7 @@ customers.get("/:shopId/customers/:customerId", requireOwner, async (c: AdminCon
                   </dd>
                 </>
               ) : null}
-              {noticeChannel?.prefs && (providers ?? []).includes("line") ? (
+              {noticeChannel && (providers ?? []).includes("line") ? (
                 <>
                   <dt>{t("customers.line_friend")}</dt>
                   <dd>{t(noticeChannel.friend === true ? "customers.line_friend_yes" : noticeChannel.friend === false ? "customers.line_friend_no" : "customers.line_friend_unknown")}</dd>
@@ -542,7 +524,7 @@ customers.get("/:shopId/customers/:customerId", requireOwner, async (c: AdminCon
                 <input type="hidden" name="customer_id" value={r.id} />
                 <label for="line-test-kind">{t("linemsg.test_kind")}</label>
                 <select id="line-test-kind" name="kind">
-                  {kindsFor(shop.settings, [], reminders).map((k) => (
+                  {kindsFor(shop.settings).map((k) => (
                     <option value={k}>{t(`notices.kind.${k}` as MessageKey)}</option>
                   ))}
                 </select>
@@ -800,6 +782,7 @@ customers.get("/:shopId/customers.csv", requireOwner, async (c: AdminContext) =>
   const base = `/admin/shops/${shopId}/customers.csv`;
   const allFields = customerFields(shop.settings ?? {});
   const choice = readCsvChoice(c, customerCsvColumns(allFields), ["member"], customerCsvPresets(allFields));
+  if (choice && choice.cols.length === 0) return csvNoColumns(c);
   // 案内メールの宛先は、同意した会員だけ（範囲「すべて」でもこの条件は外さない）
   if (choice?.preset === "mail" && c.req.query("consent") !== "yes") {
     const url = new URL(c.req.url);
@@ -815,18 +798,11 @@ customers.get("/:shopId/customers.csv", requireOwner, async (c: AdminContext) =>
   const fields = listed.fields;
   const truncated = listed.rows.length > CSV_MAX_ROWS ? { n: CSV_MAX_ROWS, what: "csvx.what_members" as const } : null;
   const rows = listed.rows.slice(0, CSV_MAX_ROWS);
-  if (choice) return c.body(csvBody(choice.cols, rows, choice.format, truncated), 200, csvHeaders(csvName(`customers-${shop.slug}${choice.preset ? `-${choice.preset}` : ""}`, truncated)));
-  const header = ["id", "email", "name", "phone", "postal_code", "state", "city", "line1", "line2", "created_at", "last_login_at", "marketing_consent", "marketing_consent_at", "marketing_consent_source", "external_provider", "external_id", ...fields.map((f) => f.key), "orders_count", "total_spent_jpy", "last_order_at", "note"];
-  const lines = rows.map((r) => {
-    const a = (r.default_address ?? {}) as Record<string, unknown>;
-    const ref = externalRef(r.external_ref);
-    const attrs = r.attributes && typeof r.attributes === "object" ? r.attributes : {};
-    const consentCols = [r.marketing_consent === true ? "yes" : r.marketing_consent === false ? "no" : "", r.marketing_consent_at ? formatDateTime(r.marketing_consent_at) : "", r.marketing_consent_source ?? ""];
-    const statCols = [r.orders_count ?? 0, r.total_spent_jpy ?? 0, r.last_order_at ? formatDateTime(r.last_order_at) : "", r.note ?? ""];
-    return [r.id, r.email, r.name, a["phone"], a["postal_code"], a["state"], a["city"], a["line1"], a["line2"], formatDateTime(r.created_at), r.last_login_at ? formatDateTime(r.last_login_at) : "", ...consentCols, ref?.provider ?? "", ref?.id ?? "", ...fields.map((f) => attrs[f.key] ?? ""), ...statCols].map(csvCell).join(",");
-  });
-  const body = "\ufeff" + [header.join(","), ...lines].join("\r\n") + "\r\n" + (truncated === null ? "" : csvTruncatedLine(truncated));
-  return c.body(body, 200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${csvName(`customers-${shop.slug}`, truncated)}.csv"`, "Cache-Control": "no-store" });
+  // 列を選ばない今までのリンクは今までの列・見出し（列の key）のまま
+  const cols = customerCsvColumns(fields);
+  const legacy = [...["id", "email", "name", "phone", "postal_code", "state", "city", "line1", "line2", "created_at", "last_login_at", "marketing_consent", "marketing_consent_at"].map((k) => cols.find((col) => col.key === k)!), { key: "marketing_consent_source", value: (r: CustomerRow) => r.marketing_consent_source ?? "" }, ...["external_provider", "external_id", ...fields.map((f) => `attr_${f.key}`), "orders_count", "total_spent_jpy", "last_order_at", "note"].map((k) => cols.find((col) => col.key === k)!)].map((col) => ({ ...col, group: "csvx.g_member" as const, label: col.key.replace(/^attr_/, "") }));
+  const out = choice ?? { cols: legacy, format: "bom" as const, preset: null };
+  return c.body(csvBody(out.cols, rows, out.format, truncated), 200, csvHeaders(csvName(`customers-${shop.slug}${out.preset ? `-${out.preset}` : ""}`, truncated)));
 });
 
 /** 独自項目を直す（0048 の customer_set_attributes。定義に無い鍵・型に合わない値は DB が断る） */
@@ -868,8 +844,7 @@ customers.post("/:shopId/customers/:customerId/line-consent/withdraw", requireOw
   const { db } = owner(c);
   const shopId = param(c, "shopId");
   const shop = await loadShop(c, shopId, "customers");
-  if (!shop) return c.text(t("shop.not_found"), 404);
-  if (!(await migrated({ db, cache: c.get("adapters").cache }, LINE_MEMBER_PREFS_MIGRATION))) return c.text(t("shop.not_found"), 404);
+  if (!shop || !UUID_RE.test(param(c, "customerId"))) return c.text(t("shop.not_found"), 404);
   await db.rpc("customer_line_marketing_consent_withdraw", { p_shop_id: shopId, p_customer_id: param(c, "customerId") });
   return c.redirect(`${customerPath(shopId, param(c, "customerId"))}?flash=line_consent_withdrawn`);
 });

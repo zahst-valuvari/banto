@@ -9,9 +9,8 @@ import { requireOwner } from "../../routes/admin/auth";
 import { can } from "../../routes/admin/access";
 import { loadShop } from "../../routes/admin/shops";
 import { moduleEnabled } from "../registry";
-import { TRYON_EXTEND_MAX, TRYON_EXTEND_MIGRATION, TRYON_LIMIT_DEFAULTS, TRYON_MODULE, TRYON_REMINDER_MIGRATION, tryonSettings, type OrgStore, type ShopStoreLink } from "./index";
-import { migrated } from "../../db/migration-state";
-import { Flash, RequestList, RequestPage, TRYON_STATUSES, loadRequest, postStatus, type RequestRow } from "./requests";
+import { TRYON_EXTEND_MAX, TRYON_LIMIT_DEFAULTS, TRYON_MODULE, tryonSettings, type OrgStore, type ShopStoreLink } from "./index";
+import { Flash, RequestList, RequestPage, TRYON_STATUSES, loadRequest, requestMedia, postStatus, type RequestRow } from "./requests";
 
 /**
  * 同梱モジュール「お店で試着」のショップの画面（docs/store-tryon.md）。ショップの stores の項目を持つ人。
@@ -51,10 +50,6 @@ tryonAdmin.get("/", requireOwner, async (c: AdminContext) => {
   const eq: Record<string, string> = { shop_id: shop.id };
   if (statusFilter) eq["status"] = statusFilter;
   if (storeFilter) eq["store_id"] = storeFilter;
-  // 取り置きの延長の欄は 0151 を当ててから
-  const extendReady = await migrated({ db, cache: c.get("adapters").cache }, TRYON_EXTEND_MIGRATION);
-  // 前日のお知らせの欄は 0152 を当ててから
-  const reminderReady = await migrated({ db, cache: c.get("adapters").cache }, TRYON_REMINDER_MIGRATION);
   const [stores, links, requests] = await Promise.all([
     shop.org_id ? db.from<OrgStore>("stores").select("id,name,active,sort_order", { eq: { org_id: shop.org_id }, order: "sort_order.asc" }) : Promise.resolve([] as OrgStore[]),
     db.from<ShopStoreLink>("shop_stores").select("store_id,tryon,sort_order", { eq: { shop_id: shop.id } }),
@@ -141,29 +136,23 @@ tryonAdmin.get("/", requireOwner, async (c: AdminContext) => {
         {intOpt("max_items", s.max_items, 1, 20)}
         <label for="max_open_per_customer">{t("tryon.max_open_per_customer")}</label>
         {intOpt("max_open_per_customer", s.max_open_per_customer, 1, 9999)}
-        {extendReady ? (
-          <>
-            <label for="extend_max">{t("tryon.extend_max")}</label>
-            {intOpt("extend_max", s.extend_max, 0, TRYON_EXTEND_MAX)}
-            <label for="extend_days">{t("tryon.extend_days")}</label>
-            {intOpt("extend_days", s.extend_days, 1, 30)}
-          </>
-        ) : null}
-        {reminderReady ? (
-          <>
-            <label for="reminder_hour">{t("tryon.reminder_hour")}</label>
-            <select id="reminder_hour" name="reminder_hour">
-              <option value="" selected={s.reminder_hour === null}>
-                {t("tryon.reminder_off")}
-              </option>
-              {Array.from({ length: 24 }, (_, h) => (
-                <option value={String(h)} selected={s.reminder_hour === h}>
-                  {tf("tryon.reminder_at", { hour: String(h) })}
-                </option>
-              ))}
-            </select>
-          </>
-        ) : null}
+        {/* 取り置きの延長（0151） */}
+        <label for="extend_max">{t("tryon.extend_max")}</label>
+        {intOpt("extend_max", s.extend_max, 0, TRYON_EXTEND_MAX)}
+        <label for="extend_days">{t("tryon.extend_days")}</label>
+        {intOpt("extend_days", s.extend_days, 1, 30)}
+        {/* 前日のお知らせ（0152） */}
+        <label for="reminder_hour">{t("tryon.reminder_hour")}</label>
+        <select id="reminder_hour" name="reminder_hour">
+          <option value="" selected={s.reminder_hour === null}>
+            {t("tryon.reminder_off")}
+          </option>
+          {Array.from({ length: 24 }, (_, h) => (
+            <option value={String(h)} selected={s.reminder_hour === h}>
+              {tf("tryon.reminder_at", { hour: String(h) })}
+            </option>
+          ))}
+        </select>
         <label for="notice">{t("tryon.notice")}</label>
         <textarea id="notice" name="notice" rows={3} maxlength={500}>
           {s.notice}
@@ -250,7 +239,7 @@ async function scopedRequest(c: AdminContext) {
 tryonAdmin.get("/requests/:id", requireOwner, async (c: AdminContext) => {
   const x = await scopedRequest(c);
   if (!x) return c.notFound();
-  return c.html(<RequestPage d={x.d} base={base(x.shop)} crumbs={crumbs(x.shop, `#${x.d.request.number}`)} shopTabs={tabs(c, x.shop)} flash={c.req.query("flash")} detail={c.req.query("detail")} />);
+  return c.html(<RequestPage d={x.d} media={await requestMedia(c, x.d)} base={base(x.shop)} crumbs={crumbs(x.shop, `#${x.d.request.number}`)} shopTabs={tabs(c, x.shop)} flash={c.req.query("flash")} detail={c.req.query("detail")} />);
 });
 
 tryonAdmin.post("/requests/:id/status", requireOwner, async (c: AdminContext) => {

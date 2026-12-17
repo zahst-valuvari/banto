@@ -295,11 +295,12 @@ HubSpot などの CRM や自社の顧客マスタと Banto の会員を結ぶた
   - ページは URL の名前か id、ブログは URL の名前か id、カテゴリーはスラッグか id で書けます。返すときは名前（ページ・ブログ）とスラッグ（カテゴリー）です。
   - 送った鍵だけ変わり、`null` か `""` で外します。表は中の鍵ごとに混ぜます（`{ "articles": { "staff": "staff-layout" } }` はほかのブログの割り当てを変えません）。知らない鍵・このショップに無い指す先は 400 `invalid_page_layouts` です。
 - 画像の取り込み（`POST /api/v1/media`、`{ "url": "https://…" }`、0119）: URL の画像を取り込んで、ページ・記事のメディアライブラリ（管理画面の編集の画面の「画像」）に足します。`content:write`、モジュール pages か blog が要ります。取り込みの決まりは商品の画像と同じです（http(s)・社内のアドレス不可・5MB・画像だけ、§7b）。返る `url` をアイキャッチ（`image_url`）や本文の画像に使います。サムネイルは作りません。
+- 本文の動画（`POST /api/v1/media/videos`、0197、メンテナの決定 2026-12-17）: 管理画面の編集の画面と同じ決まりで、本文の `::: video` に使う mp4 を置きます。`content:write`、モジュール pages か blog が要ります。mp4 だけ（中身の先頭で確かめる。mov・HEIF・AVIF は不可）・1 本 20MB まで・Banto では変換しません（スマートフォンで再生できる H.264 で書き出してください）。本文が mp4 そのもの（`Content-Type: video/mp4`）か、`multipart/form-data` の `video` と表紙の画像 `poster`（任意・5MB まで・SVG 不可）で送り、`Content-Length` が要ります。返る `url` を `::: video src="…"` に、`poster_url` を `poster="…"` に使います。動画はメディアライブラリには載りません（表紙の画像は載ります）。URL からの取り込みはありません（Worker が外から大きなファイルを取りに行かないため）。MCP には出しません（ファイルの中身を扱う口は REST だけ）。
 - アイキャッチ（`image_url`）は、このショップの画像の置き場のものだけです（管理画面と同じ規則）。ほかのホストの `/media/…` はホストを外して保存し、外の画像は 400 `invalid_image_url` です。本文の中の外の画像は、描くときに捨てます。
 - **消すのはゴミ箱へ移すだけ**（30 日で消える。戻すのは管理画面）。ブログそのものを作る・消すのも管理画面だけです。
 - 値の誤りは `invalid_<項目>`（`invalid_handle`・`invalid_title`・`invalid_content_body` など）、`handle` の重なりは 409 `handle_taken` です。リビジョンは今までどおり保存のたびに残ります。
 - MCP: `pages_list`・`page_get`・`blogs_list`・`articles_list`・`article_get`（content:read）、`page_save`・`page_trash`・`article_save`・`article_trash`（content:write、`destructiveHint`）。
-- REST: `/api/v1/pages`・`/api/v1/pages/<id か handle>`・`/api/v1/page-layouts`・`/api/v1/media`・`/api/v1/blogs`・`/api/v1/blogs/<ブログ>/articles`・`/api/v1/blogs/<ブログ>/articles/<id か handle>`。
+- REST: `/api/v1/pages`・`/api/v1/pages/<id か handle>`・`/api/v1/page-layouts`・`/api/v1/media`・`/api/v1/media/videos`・`/api/v1/blogs`・`/api/v1/blogs/<ブログ>/articles`・`/api/v1/blogs/<ブログ>/articles/<id か handle>`。
 - 公開中のページ・記事を連携サイトで出すだけなら、トークンの要らないヘッドレスの公開 API（docs/headless.md「ページ・ブログ」）を使います。
 
 ## 10. 外部プラグインの拡張データ（0084）
@@ -394,7 +395,7 @@ HubSpot などの CRM や自社の顧客マスタと Banto の会員を結ぶた
 - 商品の読み取り（一覧・詳細・作成と更新の応答）には `audience`（`{ "id", "name" }` か `null`）・`audience_mode`・`audience_hide` が載ります。
 - `GET /api/v1/audiences`（MCP の `audiences_list`、`products:read`）: `{ "items": [{ "id", "name", "product_usable" }] }`。`product_usable` が false の条件は商品に付けられません。条件の中身は返しません。モジュールが OFF なら 409 `module_disabled`。
 - 公開中の商品に hide を付けると、その場でお店の一覧・検索・件数・サイトマップ・商品フィードから消えます。まとめて付ける前に、数件で見え方を確かめてください。
-- データベースの更新 `0144_api_product_audience` が要ります。当たるまでは、会員の条件の欄と `GET /audiences` を 409（`migration_required`）で断ります（欄を黙って捨てないため）。
+- データベースの更新 `0144_api_product_audience` が要ります（v0.14.0 からは土台に含まれます）。当たるまでは、会員の条件の欄と `GET /audiences` を 409（`migration_required`）で断ります（欄を黙って捨てないため）。
 
 ## 19. 商品の項目・会員の項目の定義（0145）
 
@@ -424,7 +425,7 @@ HubSpot などの CRM や自社の顧客マスタと Banto の会員を結ぶた
 - 形の検査はデータベースが行い、違えば 400 `invalid_fields:<何番目>:<理由>`（理由は `key`・`duplicate_key`・`type`・`label`・`options`・`options_not_select`・`public`・`card`・`filter`・`unknown_property`・`not_object`、配列でなければ `invalid_fields:not_array`、多すぎれば `invalid_fields:too_many`）で断ります。管理画面と違い、合わない行を黙って捨てません。前後の空白（全角スペース・タブ・改行を含む）は取り、文字数は 1 文字ずつ（絵文字も 1 文字）数えます。
 - 会員の項目はお客様の画面に出さないので、種類の `image`・`public: true`・`card: true`・`filter: true` は断ります。
 - GET は、保存されている定義を管理画面と同じ読み方で返します（管理画面で入れた古い形の行も同じに見えます）。
-- データベースの更新 `0145_api_field_definitions` が要ります。当たるまでは 409（`migration_required`）です。
+- データベースの更新 `0145_api_field_definitions` が要ります（v0.14.0 からは土台に含まれます）。当たるまでは 409（`migration_required`）です。
 
 ## 20. 商品の発売日・公開日・店頭のみ・検索用のキーワード（0146・0148・0149・0163）
 
